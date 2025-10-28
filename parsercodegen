@@ -1,0 +1,653 @@
+/*
+Assignment:
+HW3 - Parser and Code Generator for PL/0
+Author(s): Sean Anderson, Alex Pupaza
+Language: C (only)
+To Compile:
+Scanner:
+gcc -O2 -std=c11 -o lex lex.c
+Parser/Code Generator:
+gcc -O2 -std=c11 -o parsercodegen parsercodegen.c
+To Execute (on Eustis):
+./lex <input_file.txt>
+./parsercodegen
+where:
+<input_file.txt> is the path to the PL/0 source program
+Notes:
+- lex.c accepts ONE command-line argument (input PL/0 source file)
+- parsercodegen.c accepts NO command-line arguments
+- Input filename is hard-coded in parsercodegen.c
+- Implements recursive-descent parser for PL/0 grammar
+- Generates PM/0 assembly code (see Appendix A for ISA)
+- All development and testing performed on Eustis
+Class: COP 3402 - System Software - Fall 2025
+Instructor: Dr. Jie Lin
+Due Date: Friday, October 31, 2025 at 11:59 PM ET
+*/
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#define MAX_SYMBOL_TABLE_SIZE 500
+#define MAX_CODE_LENGTH 500
+
+typedef enum {
+    skipsym = 1,
+    identsym, numbersym, plussym, minussym, multsym, slashsym,
+    eqsym, neqsym, lessym, leqsym, gtrsym, geqsym,
+    lparentsym, rparentsym, commasym, semicolonsym, periodsym,
+    becomessym, beginsym, endsym, ifsym, fisym, thensym,
+    whilesym, dosym, callsym, constsym, varsym, procsym,
+    writesym, readsym, elsesym, evensym
+} TokenType;
+
+typedef struct {
+    int kind;       // const = 1, var = 2
+    char name[12];  // name up to 11 chars
+    int val;        // number (ASCII value)
+    int level;      // L level
+    int addr;       // M address
+    int mark;       // to indicate unavailable or deleted
+} symbol;
+
+typedef struct {
+    int op;  // opcode
+    int l;   // Lexigraphical level 
+    int m;   // M field
+} instruction;
+
+// Global variables
+symbol symbol_table[MAX_SYMBOL_TABLE_SIZE];
+instruction code[MAX_CODE_LENGTH];
+int sym_index = 0; // symbol table current index 
+int code_index = 0; // assembly stack index
+int var_address = 3; // Starting address for variables
+
+// Token list from scanner
+typedef struct {
+    TokenType type;
+    char value[64];
+} Token;
+
+Token *tokens = NULL;
+int token_count = 0;
+int current_token = 0;
+
+// Function prototypes
+void error(const char *message);
+int symbol_table_check(const char *name);
+void program();
+void block();
+void const_declaration();
+int var_declaration();
+void statement();
+void condition();
+void expression();
+void term();
+void factor();
+void emit(int op, int l, int m);
+void get_next_token();
+
+// Error handling
+void error(const char *message) {
+    printf("Error: %s\n", message);
+    
+    // Write error to elf.txt (depending on the message inserted)
+    FILE *elf = fopen("elf.txt", "w");
+    if (elf) {
+        fprintf(elf, "Error: %s\n", message);
+        fclose(elf);
+    }
+    exit(1);
+}
+
+// Symbol table lookup 
+int symbol_table_check(const char *name) {
+    for (int i = 0; i < sym_index; i++) {
+        if (strcmp(symbol_table[i].name, name) == 0) {
+            return i; // returns index if true
+        }
+    }
+    return -1; // else returns -1 if no index
+}
+
+// pushing to the emit stack assembly function
+void emit(int op, int l, int m) {
+    if (code_index >= MAX_CODE_LENGTH) {
+        error("Code memory exceeded");
+    }
+    code[code_index].op = op;
+    code[code_index].l = l;
+    code[code_index].m = m;
+    code_index++;
+}
+
+// Token processing (pushing the current token to the next token)
+void get_next_token() {
+    if (current_token < token_count) {
+        current_token++;
+    }
+}
+
+Token* current() {  // grabbing the current token
+    if (current_token < token_count) {
+        return &tokens[current_token];
+    }
+    return NULL;
+}
+
+// Parser functions
+void program() { // calls block function along with checking the segment ends with a period
+    block();
+    
+    Token *t = current();
+    if (t == NULL || t->type != periodsym) {
+        error("program must end with period");
+    }
+    
+    // Emit final halt instruction
+    emit(9, 0, 3); 
+}
+
+void block() { // checks to see if its a const and var or a statement
+    const_declaration();
+    int num_vars = var_declaration();
+    
+    // Emit INC instruction for variable allocation
+    emit(6, 0, 3 + num_vars); 
+    
+    statement();
+}
+
+void const_declaration() { // const parser
+    Token *t = current();
+    if (t != NULL && t->type == constsym) {
+        get_next_token();
+        
+        do {
+            t = current();
+            if (t == NULL || t->type != identsym) {
+                error("const, var, and read keywords must be followed by identifier");
+            }
+            
+            // Check for duplicate declaration
+            if (symbol_table_check(t->value) != -1) {
+                error("symbol name has already been declared");
+            }
+            
+            char ident_name[12];
+            strncpy(ident_name, t->value, 11);
+            ident_name[11] = '\0';
+            
+            get_next_token();
+            t = current();
+            if (t == NULL || t->type != eqsym) {
+                error("constants must be assigned with =");
+            }
+            
+            get_next_token();
+            t = current();
+            if (t == NULL || t->type != numbersym) {
+                error("constants must be assigned an integer value");
+            }
+            
+            int const_value = atoi(t->value);
+            
+            // Add to symbol table
+            if (sym_index < MAX_SYMBOL_TABLE_SIZE) {
+                symbol_table[sym_index].kind = 1; // const
+                strcpy(symbol_table[sym_index].name, ident_name);
+                symbol_table[sym_index].val = const_value;
+                symbol_table[sym_index].level = 0;
+                symbol_table[sym_index].addr = 0;
+                symbol_table[sym_index].mark = 0;
+                sym_index++;
+            }
+            
+            get_next_token();
+            t = current();
+            
+            if (t != NULL && t->type == commasym) {
+                get_next_token();
+            } else {
+                break;
+            }
+        } while (1);
+        
+        if (t == NULL || t->type != semicolonsym) {
+            error("constant and variable declarations must be followed by a semicolon");
+        }
+        get_next_token();
+    }
+}
+
+int var_declaration() { // variable declaration 
+    int num_vars = 0;
+    Token *t = current();
+    
+    if (t != NULL && t->type == varsym) {
+        get_next_token();
+        
+        do {
+            num_vars++;
+            t = current();
+            if (t == NULL || t->type != identsym) {
+                error("const, var, and read keywords must be followed by identifier");
+            }
+            
+            // Check for duplicate declaration
+            if (symbol_table_check(t->value) != -1) {
+                error("symbol name has already been declared");
+            }
+            
+            // Add to symbol table
+            if (sym_index < MAX_SYMBOL_TABLE_SIZE) {
+                symbol_table[sym_index].kind = 2; // var
+                strncpy(symbol_table[sym_index].name, t->value, 11);
+                symbol_table[sym_index].name[11] = '\0';
+                symbol_table[sym_index].val = 0;
+                symbol_table[sym_index].level = 0;
+                symbol_table[sym_index].addr = var_address++;
+                symbol_table[sym_index].mark = 0;
+                sym_index++;
+            }
+            
+            get_next_token();
+            t = current();
+            
+            if (t != NULL && t->type == commasym) {
+                get_next_token();
+            } else {
+                break;
+            }
+        } while (1);
+        
+        if (t == NULL || t->type != semicolonsym) {
+            error("constant and variable declarations must be followed by a semicolon");
+        }
+        get_next_token();
+    }
+    
+    return num_vars;
+}
+
+void statement() { // if its a statement such as if,begin, while etc 
+    Token *t = current();
+    if (t == NULL) return;
+    
+    if (t->type == identsym) {
+        // Assignment statement
+        int sym_idx = symbol_table_check(t->value);
+        if (sym_idx == -1) {
+            error("undeclared identifier");
+        }
+        if (symbol_table[sym_idx].kind != 2) { // not a variable
+            error("only variable values may be altered");
+        }
+        
+        get_next_token();
+        t = current();
+        if (t == NULL || t->type != becomessym) {
+            error("assignment statements must use :=");
+        }
+        
+        get_next_token();
+        expression();
+        
+        // Emit store instruction
+        emit(4, 0, symbol_table[sym_idx].addr); 
+        symbol_table[sym_idx].mark = 1; // Mark as used
+        return;
+    }
+    else if (t->type == beginsym) { // begin
+        get_next_token();
+        
+        statement();
+        
+        t = current();
+        while (t != NULL && t->type == semicolonsym) {
+            get_next_token();
+            statement();
+            t = current();
+        }
+        
+        if (t == NULL || t->type != endsym) {
+            error("begin must be followed by end");
+        }
+        get_next_token();
+        return;
+    }
+    else if (t->type == ifsym) { // if
+        get_next_token();
+        
+        condition();
+        
+        int jpc_index = code_index;
+        emit(8, 0, 0); 
+        
+        t = current();
+        if (t == NULL || t->type != thensym) {
+            error("if must be followed by then");
+        }
+        get_next_token();
+        
+        statement();
+        
+        // Update JPC address
+        code[jpc_index].m = code_index*3;
+        
+        t = current();
+        if (t != NULL && t->type == fisym) {
+            get_next_token();
+        }
+        return;
+    }
+    else if (t->type == whilesym) { // while
+        get_next_token();
+        
+        int loop_start = code_index;
+        
+        condition();
+        
+        int jpc_index = code_index;
+        emit(8, 0, 0); // JPC 0 0 (placeholder)
+        
+        t = current();
+        if (t == NULL || t->type != dosym) {
+            error("while must be followed by do");
+        }
+        get_next_token();
+        
+        statement();
+        
+        // Jump back to condition
+        emit(7, 0, loop_start); // JMP 0 loop_start
+        
+        // Update JPC address
+        code[jpc_index].m = code_index*3;
+        return;
+    }
+    else if (t->type == readsym) { // read
+        get_next_token();
+        
+        t = current();
+        if (t == NULL || t->type != identsym) {
+            error("const, var, and read keywords must be followed by identifier");
+        }
+        
+        int sym_idx = symbol_table_check(t->value);
+        if (sym_idx == -1) {
+            error("undeclared identifier");
+        }
+        if (symbol_table[sym_idx].kind != 2) { // not a variable
+            error("only variable values may be altered");
+        }
+        
+        // Emit read and store
+        emit(9, 0, 2); // SYS 0 2 - read
+        emit(4, 0, symbol_table[sym_idx].addr); // STO 0 addr
+        symbol_table[sym_idx].mark = 1; // Mark as used
+        
+        get_next_token();
+        return;
+    }
+    else if (t->type == writesym) { // write
+        get_next_token();
+        
+        expression();
+        
+        emit(9, 0, 1); // SYS 0 1 - write
+        return;
+    }
+    // Empty statement (epsilon production) - do nothing
+}
+
+void condition() { // condition meaning (comparsion operators of two expresions)
+    Token *t = current();
+    if (t == NULL) {
+        error("condition must contain comparison operator");
+    }
+    
+    if (t->type == evensym) {
+        get_next_token();
+        expression();
+        emit(2, 0, 11); // OPR 0 11 - EVEN
+    } else {
+        expression();
+        
+        t = current();
+        if (t == NULL || (t->type != eqsym && t->type != neqsym && 
+                          t->type != lessym && t->type != leqsym &&
+                          t->type != gtrsym && t->type != geqsym)) {
+            error("condition must contain comparison operator");
+        }
+        
+        TokenType rel_op = t->type;
+        get_next_token();
+        
+        expression();
+        
+        // Emit appropriate relational operator
+        switch (rel_op) {
+            case eqsym:  emit(2, 0, 5); break;  // EQL
+            case neqsym: emit(2, 0, 6); break;  // NEQ
+            case lessym: emit(2, 0, 7); break;  // LSS
+            case leqsym: emit(2, 0, 8); break;  // LEQ
+            case gtrsym: emit(2, 0, 9); break;  // GTR
+            case geqsym: emit(2, 0, 10); break; // GEQ
+            default: break;
+        }
+    }
+}
+
+void expression() { // two terms adding or subtracting to each other
+    Token *t = current();
+    int negative = 0;
+    
+    if (t != NULL && t->type == minussym) {
+        negative = 1;
+        get_next_token();
+        term();
+        if (negative) {
+            emit(2, 0, 2); // SUB (0 - term)
+            emit(1, 0, 0); // LIT 0 0
+            emit(2, 0, 2); // OPR 0 2 - SUB
+        }
+    } else {
+        if (t != NULL && t->type == plussym) {
+            get_next_token();
+        }
+        term();
+    }
+    
+    t = current();
+    while (t != NULL && (t->type == plussym || t->type == minussym)) {
+        TokenType op = t->type;
+        get_next_token();
+        term();
+        
+        if (op == plussym) {
+            emit(2, 0, 1); // OPR 0 1 - ADD
+        } else {
+            emit(2, 0, 2); // OPR 0 2 - SUB
+        }
+        
+        t = current();
+    }
+}
+
+void term() { // factor * factor
+    factor();
+    
+    Token *t = current();
+    while (t != NULL && (t->type == multsym || t->type == slashsym)) {
+        TokenType op = t->type;
+        get_next_token();
+        factor();
+        
+        if (op == multsym) {
+            emit(2, 0, 3); // OPR 0 3 - MUL
+        } else {
+            emit(2, 0, 4); // OPR 0 4 - DIV
+        }
+        
+        t = current();
+    }
+}
+
+void factor() { // identifer number or expression
+    Token *t = current();
+    if (t == NULL) {
+        error("arithmetic equations must contain operands, parentheses, numbers, or symbols");
+    }
+    
+    if (t->type == identsym) {
+        int sym_idx = symbol_table_check(t->value);
+        if (sym_idx == -1) {
+            error("undeclared identifier");
+        }
+        
+        if (symbol_table[sym_idx].kind == 1) { // constant
+            emit(1, 0, symbol_table[sym_idx].val); // LIT 0 value
+        } else { // variable
+            emit(3, 0, symbol_table[sym_idx].addr); // LOD 0 addr
+            symbol_table[sym_idx].mark = 1; // Mark as used
+        }
+        
+        get_next_token();
+    }
+    else if (t->type == numbersym) {
+        int value = atoi(t->value);
+        emit(1, 0, value); // LIT 0 value
+        get_next_token();
+    }
+    else if (t->type == lparentsym) {
+        get_next_token();
+        expression();
+        
+        t = current();
+        if (t == NULL || t->type != rparentsym) {
+            error("right parenthesis must follow left parenthesis");
+        }
+        get_next_token();
+    }
+    else {
+        error("arithmetic equations must contain operands, parentheses, numbers, or symbols");
+    }
+}
+
+int main() {
+    // Read tokens from scanner output (hard-coded filename)
+    FILE *token_file = fopen("tokens.txt", "r");
+    if (!token_file) {
+        error("Cannot open token file");
+    }
+    
+    // First, count tokens
+    token_count = 0;
+    int ch;
+    while ((ch = fgetc(token_file)) != EOF) {
+        if (ch == '\n') token_count++;
+    }
+    
+    // Allocate token array
+    tokens = malloc(token_count * sizeof(Token));
+    if (!tokens) {
+        error("Memory allocation failed");
+    }
+    
+    // Read tokens
+    fseek(token_file, 0, SEEK_SET);
+    for (int i = 0; i < token_count; i++) {
+        int type;
+        if (fscanf(token_file, "%d", &type) != 1) {
+            error("Invalid token file format");
+        }
+        
+        tokens[i].type = (TokenType)type;
+        
+        // Read value if it's an identifier or number
+        if (type == identsym || type == numbersym) {
+            if (fscanf(token_file, "%63s", tokens[i].value) != 1) {
+                error("Invalid token file format");
+            }
+        } else {
+            tokens[i].value[0] = '\0';
+        }
+    }
+    fclose(token_file);
+    
+    // Check for scanning errors
+    for (int i = 0; i < token_count; i++) {
+        if (tokens[i].type == skipsym) {
+            error("Scanning error detected by lexer (skipsym present)");
+        }
+    }
+    
+    // Initialize with JMP instruction
+    emit(7, 0, 3); // JMP 0 3
+    
+    // Start parsing
+    program();
+    
+    // Output assembly code to terminal
+    printf("Assembly Code:\n");
+    printf("Line OP L M\n");
+    char* name = malloc (3 * sizeof(char));
+    for (int i = 0; i < code_index; i++) {
+switch (code[i].op) { // this is a switch case machine that takes the Opcode and from that decide which name to assign to the print
+case 1:
+name = "LIT";
+break;
+case 2:
+name = "OPR";
+break;
+case 3:
+name = "LOD";
+break;
+case 4:
+name = "STO";
+break;
+case 5:
+name = "CAL";
+break;
+case 6:
+name = "INC";
+break;
+case 7:
+name = "JMP";
+break;
+case 8:
+name = "JPC";
+break;
+case 9:
+name = "SYS";
+break;
+}
+        printf("%-4d %-2s %-1d %-2d\n", i, name, code[i].l, code[i].m);
+    }
+    
+    // Output symbol table
+    printf("\nSymbol Table:\n");
+    printf("Kind | Name | Value | Level | Address | Mark\n");
+    printf("---------------------------------------------------\n");
+    for (int i = 0; i < sym_index; i++) {
+        printf("%-4d | %-4s | %-5d | %-5d | %-7d | %-4d\n",
+               symbol_table[i].kind, symbol_table[i].name, symbol_table[i].val,
+               symbol_table[i].level, symbol_table[i].addr, symbol_table[i].mark);
+    }
+    
+    // Write code to elf.txt
+    FILE *elf = fopen("elf.txt", "w");
+    if (elf) {
+        for (int i = 0; i < code_index; i++) {
+            fprintf(elf, "%d %d %d\n", code[i].op, code[i].l, code[i].m);
+        }
+        fclose(elf);
+    }
+    
+    free(tokens);
+    return 0;
+}
